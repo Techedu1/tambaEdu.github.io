@@ -24,8 +24,8 @@ This site serves as a central hub for my professional profile, featuring:
 
 ## 📸 Preview
 
-[🔗 Visit My Portfolio](https://techedu1.github.io/tambaEdu.github.io/)  
-*(Live link to the website)*  
+[🔗 Visit My Portfolio]  
+https://github.com/Techedu1/tambaEdu.github.io/tree/main  
 
 ---
 
