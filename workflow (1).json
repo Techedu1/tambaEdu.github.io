@@ -1,0 +1,794 @@
+{
+  "name": "workflow",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "eod-report",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "d1646265-5f2b-4ba0-a55d-8eec481336f3",
+      "name": "1. EOD Report Submitted",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -2304,
+        -48
+      ],
+      "webhookId": "eod-report-intake"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 2. VALIDATION\n// Checks the incoming EOD report has everything needed before it goes anywhere expensive (AI, sheets, notifications).\nconst body = items[0].json.body || items[0].json;\n\nconst required = ['employeeName', 'employeeEmail', 'reportDate', 'tasksCompleted', 'blockers', 'hoursWorked', 'tomorrowPlan'];\nconst missing = required.filter(f => body[f] === undefined || body[f] === null || String(body[f]).trim() === '');\n\nconst hoursOk = body.hoursWorked !== undefined && !isNaN(Number(body.hoursWorked)) && Number(body.hoursWorked) >= 0 && Number(body.hoursWorked) <= 16;\nconst emailOk = body.employeeEmail && /.+@.+\\..+/.test(body.employeeEmail);\n\nconst isValid = missing.length === 0 && hoursOk && emailOk;\n\nreturn [{\n  json: {\n    ...body,\n    isValid,\n    validationErrors: [\n      ...missing.map(f => `Missing field: ${f}`),\n      ...(hoursOk ? [] : ['hoursWorked must be a number between 0 and 16']),\n      ...(emailOk ? [] : ['employeeEmail is not a valid email address'])\n    ],\n    submittedAt: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "e2a6397a-ef9a-4966-bf1a-569c3e7a17be",
+      "name": "2. Validate Submission",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2080,
+        -48
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond_valid",
+              "leftValue": "={{ $json.isValid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "22584025-14cc-4185-ab90-2a543bae3fee",
+      "name": "3. Valid Submission?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -1856,
+        -48
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"status\": \"rejected\", \"errors\": $json.validationErrors } }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "80686412-7782-4674-93e5-7c04f56b1b4f",
+      "name": "3a. Respond - Rejected (400)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -1632,
+        48
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": "={{ $vars.EOD_LOG_SHEET_ID || 'REPLACE_WITH_GOOGLE_SHEET_ID' }}",
+        "sheetName": "={{ 'Errors' }}",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "dcbbd4ff-a939-48da-a4b3-3cd0279389b9",
+      "name": "3b. Log Invalid Submission",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        -1408,
+        48
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "tAfmeR8l8Mc6J084",
+          "name": "working with saved"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// 4. BUILD AI PROMPT\n// Turns the raw report into a structured instruction for the model, and asks for strict JSON back so downstream branching logic is reliable.\nconst r = items[0].json;\n\nconst prompt = `You are reviewing an employee End of Day (EOD) report for completeness, clarity and risk.\n\nEmployee: ${r.employeeName}\nDate: ${r.reportDate}\nHours worked: ${r.hoursWorked}\n\nTasks completed:\n${r.tasksCompleted}\n\nBlockers reported:\n${r.blockers}\n\nPlan for tomorrow:\n${r.tomorrowPlan}\n\nReturn ONLY valid JSON, no markdown, no commentary, in exactly this shape:\n{\n  \"completeness_score\": 0-100,\n  \"quality_score\": 0-100,\n  \"has_blocker\": true|false,\n  \"blocker_severity\": \"none|low|medium|high\",\n  \"sentiment\": \"positive|neutral|negative\",\n  \"summary\": \"one sentence summary\",\n  \"flags\": [\"short strings for anything unusual, vague, or risky\"]\n}`;\n\nreturn [{ json: { ...r, aiPrompt: prompt } }];"
+      },
+      "id": "9a7d769f-8094-4a5f-8fe9-1978b1d732a0",
+      "name": "4. Build AI Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1632,
+        -144
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $vars.LLM_API_URL || 'https://api.anthropic.com/v1/messages' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { \"model\": \"claude-sonnet-4-6\", \"max_tokens\": 500, \"messages\": [ { \"role\": \"user\", \"content\": $json.aiPrompt } ] } }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "4f508615-e61f-4496-896a-9cf410963f5b",
+      "name": "5. AI Review (LLM Call)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -1408,
+        -144
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "WDGu5aQfBf1D7XgX",
+          "name": "test 2"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 6. PARSE AI RESPONSE\n// Defensive parsing: the model is asked for pure JSON, but we never trust an external call blindly.\nconst raw = items[0].json;\nlet text = '';\ntry {\n  text = raw.content && raw.content[0] && raw.content[0].text ? raw.content[0].text : JSON.stringify(raw);\n} catch (e) {\n  text = JSON.stringify(raw);\n}\n\nlet parsed;\nlet parseOk = true;\ntry {\n  const cleaned = text.replace(/```json|```/g, '').trim();\n  parsed = JSON.parse(cleaned);\n} catch (e) {\n  parseOk = false;\n  parsed = { error: 'AI response was not valid JSON', rawText: text };\n}\n\nreturn [{\n  json: {\n    ...$('4. Build AI Prompt').first().json,\n    aiParseOk: parseOk,\n    aiResult: parsed\n  }\n}];"
+      },
+      "id": "8982be89-ef11-416f-a676-9074c98e7372",
+      "name": "6. Parse AI Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1184,
+        -144
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond_parse_ok",
+              "leftValue": "={{ $json.aiParseOk }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "8a612b97-bd33-4ad0-80b5-c422ace7c788",
+      "name": "7. AI Parse OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -960,
+        -144
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": "={{ $vars.SLACK_ADMIN_CHANNEL || '#automation-alerts' }}",
+        "text": "=:warning: EOD automation could not parse the AI response for {{ $json.employeeName }} ({{ $json.reportDate }}). Falling back to manual review. Raw text logged in Errors sheet.",
+        "otherOptions": {}
+      },
+      "id": "a92ff6e9-0556-45b2-8da6-941639d890ee",
+      "name": "7a. Alert Admin - AI Parse Failure",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.1,
+      "position": [
+        -736,
+        48
+      ],
+      "webhookId": "e71b0235-39ca-4821-bc56-d646504a988c",
+      "credentials": {
+        "slackApi": {
+          "id": "MN9UE87b5CedGJuT",
+          "name": "Slack account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": "={{ $vars.EOD_LOG_SHEET_ID || 'REPLACE_WITH_GOOGLE_SHEET_ID' }}",
+        "sheetName": "={{ 'Errors' }}",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "dbf616f5-5908-48c6-b91e-271a92acdca2",
+      "name": "7b. Log AI Failure (Manual Review Queue)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        -512,
+        48
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "tAfmeR8l8Mc6J084",
+          "name": "working with saved"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.aiResult.has_blocker }}",
+                    "rightValue": true,
+                    "operator": {
+                      "type": "boolean",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.aiResult.completeness_score }}",
+                    "rightValue": 70,
+                    "operator": {
+                      "type": "number",
+                      "operation": "lt"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "f8785208-12d6-4eb1-ac7c-50de5065f7ba",
+      "name": "8. Route by AI Result",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        -736,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": "={{ $vars.SLACK_MANAGER_CHANNEL || '#team-blockers' }}",
+        "text": "=:rotating_light: Blocker reported by {{ $json.employeeName }} ({{ $json.aiResult.blocker_severity }} severity)\\nSummary: {{ $json.aiResult.summary }}\\nDate: {{ $json.reportDate }}",
+        "otherOptions": {}
+      },
+      "id": "ab0817ef-1c8c-46f0-afbe-17926f4e0271",
+      "name": "8a. Notify Manager - Blocker",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.1,
+      "position": [
+        -512,
+        -336
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "webhookId": "966ee13b-7051-4858-b30c-851af22a6936",
+      "credentials": {
+        "slackApi": {
+          "id": "MN9UE87b5CedGJuT",
+          "name": "Slack account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { ...items[0].json, routeTaken: 'complete', status: 'ok' } }];"
+      },
+      "id": "49eb5892-76ca-4075-ac8e-6e5beae169ef",
+      "name": "8c. Mark as Complete",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -512,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": "={{ $vars.EOD_LOG_SHEET_ID || 'REPLACE_WITH_GOOGLE_SHEET_ID' }}",
+        "sheetName": "={{ 'EOD_Log' }}",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "78661308-37f2-4686-99d7-02186ec3fd65",
+      "name": "9. Log to Master Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        -288,
+        -144
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "tAfmeR8l8Mc6J084",
+          "name": "working with saved"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "amount": 4,
+        "unit": "hours"
+      },
+      "id": "4fdf90e2-4b84-418d-956d-aa6fccb68937",
+      "name": "10a. Wait 4h (Escalation Window)",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        -288,
+        -384
+      ],
+      "webhookId": "eod-escalation-resume"
+    },
+    {
+      "parameters": {
+        "operation": "lookup",
+        "documentId": "={{ $vars.EOD_LOG_SHEET_ID || 'REPLACE_WITH_GOOGLE_SHEET_ID' }}"
+      },
+      "id": "c1dbcd22-e4af-436b-9f8e-f6b40ebafb41",
+      "name": "10b. Check If Blocker Resolved",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        -64,
+        -384
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "tAfmeR8l8Mc6J084",
+          "name": "working with saved"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.resolved }}",
+              "rightValue": "true",
+              "operator": {
+                "type": "string",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "49fd2380-0885-4ea7-b54c-dfdf942147f3",
+      "name": "10c. Still Unresolved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        160,
+        -384
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"status\": \"accepted\", \"route\": $json.routeTaken || 'processed', \"aiSummary\": $json.aiResult ? $json.aiResult.summary : null } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "a4475a6f-5358-4de1-bc82-20e439cd3bcc",
+      "name": "11. Respond - Accepted (200)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -64,
+        -144
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "9b9583cf-3206-4987-a3fe-01db1760f028",
+      "name": "GLOBAL: Workflow Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        -2304,
+        464
+      ],
+      "notes": "Assign this workflow as the 'Error Workflow' in Settings for the main EOD workflow so any uncaught node failure lands here instead of failing silently."
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": "={{ $vars.SLACK_ADMIN_CHANNEL || '#automation-alerts' }}",
+        "text": "=:x: EOD Review workflow failed.\\nNode: {{ $json.execution.error.node.name }}\\nMessage: {{ $json.execution.error.message }}\\nExecution: {{ $json.execution.id }}",
+        "otherOptions": {}
+      },
+      "id": "66e3f260-57c8-45c1-a57b-dd31521d8e0c",
+      "name": "GLOBAL: Notify Admin of Failure",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.1,
+      "position": [
+        -2080,
+        464
+      ],
+      "webhookId": "2e84ed17-5b20-47c1-8440-5fac9784bd77",
+      "credentials": {
+        "slackApi": {
+          "id": "MN9UE87b5CedGJuT",
+          "name": "Slack account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "filters": {}
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        -512,
+        -144
+      ],
+      "id": "7d34ff9b-bb21-49ea-9046-d5002f77172b",
+      "name": "Get many messages",
+      "webhookId": "25b2ddfb-bb84-473d-9232-67d81177d84d",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CmmHGqQy3EFqWkfU",
+          "name": "SAVED KEY"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "filters": {}
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        384,
+        -384
+      ],
+      "id": "f0d0af69-952c-42ec-a063-ace104e44844",
+      "name": "Get many messages1",
+      "webhookId": "37ccbb5d-37fb-4401-929b-b6273a3aa76c",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "CmmHGqQy3EFqWkfU",
+          "name": "SAVED KEY"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "1. EOD Report Submitted": {
+      "main": [
+        [
+          {
+            "node": "2. Validate Submission",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "2. Validate Submission": {
+      "main": [
+        [
+          {
+            "node": "3. Valid Submission?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "3. Valid Submission?": {
+      "main": [
+        [
+          {
+            "node": "4. Build AI Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "3a. Respond - Rejected (400)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "3a. Respond - Rejected (400)": {
+      "main": [
+        [
+          {
+            "node": "3b. Log Invalid Submission",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "4. Build AI Prompt": {
+      "main": [
+        [
+          {
+            "node": "5. AI Review (LLM Call)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "5. AI Review (LLM Call)": {
+      "main": [
+        [
+          {
+            "node": "6. Parse AI Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "6. Parse AI Response": {
+      "main": [
+        [
+          {
+            "node": "7. AI Parse OK?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "7. AI Parse OK?": {
+      "main": [
+        [
+          {
+            "node": "8. Route by AI Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "7a. Alert Admin - AI Parse Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "7a. Alert Admin - AI Parse Failure": {
+      "main": [
+        [
+          {
+            "node": "7b. Log AI Failure (Manual Review Queue)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "8. Route by AI Result": {
+      "main": [
+        [
+          {
+            "node": "8a. Notify Manager - Blocker",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Get many messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "8a. Notify Manager - Blocker": {
+      "main": [
+        [
+          {
+            "node": "9. Log to Master Sheet",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "10a. Wait 4h (Escalation Window)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "8c. Mark as Complete": {
+      "main": [
+        [
+          {
+            "node": "9. Log to Master Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "9. Log to Master Sheet": {
+      "main": [
+        [
+          {
+            "node": "11. Respond - Accepted (200)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "10a. Wait 4h (Escalation Window)": {
+      "main": [
+        [
+          {
+            "node": "10b. Check If Blocker Resolved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "10b. Check If Blocker Resolved": {
+      "main": [
+        [
+          {
+            "node": "10c. Still Unresolved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "10c. Still Unresolved?": {
+      "main": [
+        [
+          {
+            "node": "Get many messages1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GLOBAL: Workflow Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "GLOBAL: Notify Admin of Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get many messages": {
+      "main": [
+        [
+          {
+            "node": "9. Log to Master Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "1c795ba6-0480-4df3-a77f-89ca3d08c44e",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "2ca3a5311853de50a875b3504fa59e0eacc27554f40067e076124d4f743b6ad9"
+  },
+  "id": "kquUEjh3NyhVHolt",
+  "tags": []
+}
